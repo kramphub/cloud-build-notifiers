@@ -17,6 +17,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +28,7 @@ import (
 
 	cbpb "cloud.google.com/go/cloudbuild/apiv1/v2/cloudbuildpb"
 	"github.com/GoogleCloudPlatform/cloud-build-notifiers/lib/notifiers"
+	jwt "github.com/golang-jwt/jwt/v4"
 )
 
 const githubToken = "ghtABC="
@@ -238,4 +242,203 @@ func TestGetAndSetCommitterInfo(t *testing.T) {
 	if build.Substitutions["GH_COMMITTER_LOGIN"] != "human-tagger" {
 		t.Errorf("Failed to get tagger login")
 	}
+}
+
+type fakeBindingResolver struct{}
+
+func (f *fakeBindingResolver) Resolve(_ context.Context, _ notifiers.SecretGetter, _ *cbpb.Build) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
+func TestOrgAwareSendNotification(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	const sendIssueTemplate = `{"assignee":"{{.Build.Substitutions.GH_COMMITTER_LOGIN}}","title":"Build {{.Build.Status}}","body":"Logs: {{.Build.LogUrl}}"}`
+
+	makeCfg := func() *notifiers.Config {
+		return &notifiers.Config{
+			Spec: &notifiers.Spec{
+				Notification: &notifiers.Notification{
+					Filter: `build.status in [Build.Status.FAILURE, Build.Status.TIMEOUT]`,
+					Delivery: map[string]interface{}{
+						"githubToken": map[interface{}]interface{}{"secretRef": "github-token"},
+						"githubRepo":  "not-used",
+					},
+				},
+				Secrets: []*notifiers.Secret{{LocalName: "github-token", ResourceName: "projects/p/secrets/github-token-secret/versions/1"}},
+			},
+		}
+	}
+
+	t.Run("routes token org to secret token and app org to KMS-signed GitHub App", func(t *testing.T) {
+		// GIVEN a fake GitHub server tracking auth headers and API calls per repo
+		var gotAuths []string
+		var gotPaths []string
+		var server *httptest.Server
+		server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPaths = append(gotPaths, r.Method+" "+r.URL.Path)
+			if r.Method == http.MethodPost && r.URL.Path == "/app/installations/987654/access_tokens" {
+				claims := &jwt.RegisteredClaims{}
+				_, err := jwt.ParseWithClaims(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), claims, func(tok *jwt.Token) (interface{}, error) {
+					return &key.PublicKey, nil
+				}, jwt.WithValidMethods([]string{"RS256"}))
+				if err != nil || claims.Issuer != "123456" {
+					http.Error(w, "invalid jwt", http.StatusUnauthorized)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"token":"app-inst-token","expires_at":"2099-01-01T00:00:00Z"}`))
+				return
+			}
+
+			gotAuths = append(gotAuths, r.Header.Get("Authorization"))
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/commits/abc123"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"author":{"type":"User","login":"octocat"}}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"state": "open",
+					"url":   server.URL + "/repos" + r.URL.Path + "/1",
+				})
+			case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/issues/1"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"state":"closed"}`))
+			default:
+				http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		t.Setenv("GITHUB_APPS", `{"org-one":{"token_secret_ref":"github-token"},"org-two":{"app_id":123456,"installation_id":987654,"private_key_kms_key_name":"projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1"}}`)
+
+		n := &githubissuesNotifier{
+			apiEndpoint: server.URL + "/repos",
+			ghBaseURL:   server.URL,
+			kmsClient:   &fakeKMS{key: key},
+		}
+		if err := n.SetUp(context.Background(), makeCfg(), sendIssueTemplate, new(fakeSecretGetter), new(fakeBindingResolver)); err != nil {
+			t.Fatalf("SetUp failed: %v", err)
+		}
+
+		// WHEN builds fail in org-one and org-two
+		tokenOrgBuild := &cbpb.Build{
+			Id:     "build-org-one",
+			Status: cbpb.Build_FAILURE,
+			LogUrl: "https://console.cloud.google.com/logs",
+			Substitutions: map[string]string{
+				"REPO_FULL_NAME": "org-one/example-repo",
+				"REVISION_ID":    "abc123",
+			},
+		}
+		appOrgBuild := &cbpb.Build{
+			Id:     "build-org-two",
+			Status: cbpb.Build_FAILURE,
+			LogUrl: "https://console.cloud.google.com/logs",
+			Substitutions: map[string]string{
+				"REPO_FULL_NAME": "org-two/example-repo",
+				"REVISION_ID":    "abc123",
+			},
+		}
+		if err := n.SendNotification(context.Background(), tokenOrgBuild); err != nil {
+			t.Fatalf("org-one SendNotification failed: %v", err)
+		}
+		if err := n.SendNotification(context.Background(), appOrgBuild); err != nil {
+			t.Fatalf("org-two SendNotification failed: %v", err)
+		}
+
+		// THEN org-one used the static secret token and org-two used the minted installation token for commit, create, and close
+		wantAuths := []string{
+			"token " + githubToken,
+			"token " + githubToken,
+			"token " + githubToken,
+			"token app-inst-token",
+			"token app-inst-token",
+			"token app-inst-token",
+		}
+		if strings.Join(gotAuths, ",") != strings.Join(wantAuths, ",") {
+			t.Errorf("got auths %v, want %v", gotAuths, wantAuths)
+		}
+		if len(gotPaths) != 7 { // 3 org-one + 1 token exchange + 3 org-two
+			t.Errorf("unexpected API call sequence: %v", gotPaths)
+		}
+	})
+
+	t.Run("unknown organization logs error and acks without calling GitHub", func(t *testing.T) {
+		// GIVEN
+		called := false
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		t.Setenv("GITHUB_APPS", `{"org-one":{"token_secret_ref":"github-token"}}`)
+		n := &githubissuesNotifier{apiEndpoint: server.URL + "/repos"}
+		if err := n.SetUp(context.Background(), makeCfg(), sendIssueTemplate, new(fakeSecretGetter), new(fakeBindingResolver)); err != nil {
+			t.Fatalf("SetUp failed: %v", err)
+		}
+
+		// WHEN
+		err := n.SendNotification(context.Background(), &cbpb.Build{
+			Id:     "build-unknown",
+			Status: cbpb.Build_FAILURE,
+			LogUrl: "https://console.cloud.google.com/logs",
+			Substitutions: map[string]string{
+				"REPO_FULL_NAME": "unknown-org/some-repo",
+			},
+		})
+
+		// THEN
+		if err != nil {
+			t.Errorf("expected nil (ack), got %v", err)
+		}
+		if called {
+			t.Errorf("expected no GitHub API call for unconfigured org")
+		}
+	})
+
+	t.Run("falls back to delivery.githubToken when GITHUB_APPS is unset", func(t *testing.T) {
+		// GIVEN GITHUB_APPS is unset
+		var gotAuth string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"state":"closed"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"author":{"type":"User","login":"octocat"}}`))
+		}))
+		defer server.Close()
+
+		n := &githubissuesNotifier{apiEndpoint: server.URL + "/repos"}
+		if err := n.SetUp(context.Background(), makeCfg(), sendIssueTemplate, new(fakeSecretGetter), new(fakeBindingResolver)); err != nil {
+			t.Fatalf("SetUp failed: %v", err)
+		}
+
+		// WHEN
+		err := n.SendNotification(context.Background(), &cbpb.Build{
+			Id:     "build-legacy",
+			Status: cbpb.Build_FAILURE,
+			LogUrl: "https://console.cloud.google.com/logs",
+			Substitutions: map[string]string{
+				"REPO_FULL_NAME": "org-one/example-repo",
+				"REVISION_ID":    "abc123",
+			},
+		})
+
+		// THEN
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if gotAuth != "token "+githubToken {
+			t.Errorf("got auth %q, want %q", gotAuth, "token "+githubToken)
+		}
+	})
 }

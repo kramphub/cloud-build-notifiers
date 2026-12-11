@@ -20,13 +20,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"text/template"
 
-	"github.com/GoogleCloudPlatform/cloud-build-notifiers/lib/notifiers"
-	log "github.com/golang/glog"
-
 	cbpb "cloud.google.com/go/cloudbuild/apiv1/v2/cloudbuildpb"
+	kms "cloud.google.com/go/kms/apiv1"
+	"github.com/GoogleCloudPlatform/cloud-build-notifiers/lib/notifiers"
+	"github.com/bradleyfalzon/ghinstallation/v2"
+	log "github.com/golang/glog"
 )
 
 const (
@@ -41,10 +43,15 @@ func main() {
 }
 
 type githubissuesNotifier struct {
-	filter      notifiers.EventFilter
-	tmpl        *template.Template
-	githubToken string
-	githubRepo  string
+	filter        notifiers.EventFilter
+	tmpl          *template.Template
+	githubToken   string
+	githubRepo    string
+	clientsByOrg  map[string]*http.Client
+	defaultClient *http.Client
+	apiEndpoint   string
+	ghBaseURL     string
+	kmsClient     kmsAsymmetricSigner
 
 	br       notifiers.BindingResolver
 	tmplView *notifiers.TemplateView
@@ -53,6 +60,13 @@ type githubissuesNotifier struct {
 type githubissuesMessage struct {
 	Title string              `json:"title"`
 	Body  *notifiers.Template `json:"body"`
+}
+
+func (g *githubissuesNotifier) endpoint() string {
+	if g.apiEndpoint != "" {
+		return g.apiEndpoint
+	}
+	return githubApiEndpoint
 }
 
 func (g *githubissuesNotifier) SetUp(ctx context.Context, cfg *notifiers.Config, issueTemplate string, sg notifiers.SecretGetter, br notifiers.BindingResolver) error {
@@ -75,6 +89,61 @@ func (g *githubissuesNotifier) SetUp(ctx context.Context, cfg *notifiers.Config,
 	}
 	g.tmpl = tmpl
 
+	if rawApps, hasGitHubApps := notifiers.GetEnv("GITHUB_APPS"); hasGitHubApps {
+		apps, err := ParseGitHubApps(rawApps)
+		if err != nil {
+			return fmt.Errorf("failed to parse GITHUB_APPS: %w", err)
+		}
+
+		if usesKMS(apps) && g.kmsClient == nil {
+			kmsClient, err := kms.NewKeyManagementClient(ctx)
+			if err != nil {
+				return fmt.Errorf("failed to create Cloud KMS client: %w", err)
+			}
+			g.kmsClient = kmsClient
+		}
+
+		orgs := make([]string, 0, len(apps))
+		for org := range apps {
+			orgs = append(orgs, org)
+		}
+		sort.Strings(orgs)
+
+		g.clientsByOrg = make(map[string]*http.Client, len(apps))
+		for _, org := range orgs {
+			app := apps[org]
+			if app.TokenSecretRef != "" {
+				wuResource, err := notifiers.FindSecretResourceName(cfg.Spec.Secrets, app.TokenSecretRef)
+				if err != nil {
+					return fmt.Errorf("failed to find Secret for organization %q ref %q: %w", org, app.TokenSecretRef, err)
+				}
+				wu, err := sg.GetSecret(ctx, wuResource)
+				if err != nil {
+					return fmt.Errorf("failed to get token secret for organization %q: %w", org, err)
+				}
+				g.clientsByOrg[org] = &http.Client{Transport: &tokenTransport{token: wu}}
+				log.Infof("GitHub token configured for organization %q (secret_ref=%q)", org, app.TokenSecretRef)
+				continue
+			}
+
+			appsTransport, err := ghinstallation.NewAppsTransportWithOptions(
+				http.DefaultTransport,
+				app.AppID,
+				ghinstallation.WithSigner(NewKMSSigner(g.kmsClient, app.PrivateKeyKMSKeyName)),
+			)
+			if err != nil {
+				return fmt.Errorf("failed to create GitHub App transport for organization %q: %w", org, err)
+			}
+			if g.ghBaseURL != "" {
+				appsTransport.BaseURL = g.ghBaseURL
+			}
+			tr := ghinstallation.NewFromAppsTransport(appsTransport, app.InstallationID)
+			g.clientsByOrg[org] = &http.Client{Transport: tr}
+			log.Infof("GitHub App configured for organization %q (app_id=%d, installation_id=%d, kms_key=%q)", org, app.AppID, app.InstallationID, app.PrivateKeyKMSKeyName)
+		}
+		return nil
+	}
+
 	wuRef, err := notifiers.GetSecretRef(cfg.Spec.Notification.Delivery, githubTokenSecretName)
 	if err != nil {
 		return fmt.Errorf("failed to get Secret ref from delivery config (%v) field %q: %w", cfg.Spec.Notification.Delivery, githubTokenSecretName, err)
@@ -88,8 +157,28 @@ func (g *githubissuesNotifier) SetUp(ctx context.Context, cfg *notifiers.Config,
 		return fmt.Errorf("failed to get token secret: %w", err)
 	}
 	g.githubToken = wu
+	g.defaultClient = &http.Client{Transport: &tokenTransport{token: wu}}
+	log.Infof("GitHub token configured from delivery.%s (GITHUB_APPS not set)", githubTokenSecretName)
 
 	return nil
+}
+
+func (g *githubissuesNotifier) clientForRepo(repo string) (*http.Client, error) {
+	if g.clientsByOrg != nil {
+		org, err := parseGithubOrg(repo)
+		if err != nil {
+			return nil, err
+		}
+		client, ok := g.clientsByOrg[org]
+		if !ok {
+			return nil, fmt.Errorf("no GitHub App or token configured for organization %q", org)
+		}
+		return client, nil
+	}
+	if g.defaultClient != nil {
+		return g.defaultClient, nil
+	}
+	return &http.Client{Transport: &tokenTransport{token: g.githubToken}}, nil
 }
 
 func (g *githubissuesNotifier) SendNotification(ctx context.Context, build *cbpb.Build) error {
@@ -103,7 +192,14 @@ func (g *githubissuesNotifier) SendNotification(ctx context.Context, build *cbpb
 		log.Warningf("could not determine GitHub repository from build, skipping notification")
 		return nil
 	}
-	webhookURL := fmt.Sprintf("%s/%s/issues", githubApiEndpoint, repo)
+
+	client, err := g.clientForRepo(repo)
+	if err != nil {
+		log.Errorf("%v (build id = %s, repo = %q), skipping notification", err, build.Id, repo)
+		return nil
+	}
+
+	webhookURL := fmt.Sprintf("%s/%s/issues", g.endpoint(), repo)
 
 	log.Infof("sending GitHub Issue webhook for Build %q (status: %q) to url %q", build.Id, build.Status, webhookURL)
 
@@ -112,7 +208,7 @@ func (g *githubissuesNotifier) SendNotification(ctx context.Context, build *cbpb
 		log.Errorf("failed to resolve bindings :%v", err)
 	}
 
-	GetAndSetCommitterInfo(ctx, build, g, githubApiEndpoint)
+	GetAndSetCommitterInfo(ctx, build, g, g.endpoint())
 
 	g.tmplView = &notifiers.TemplateView{
 		Build:  &notifiers.BuildView{Build: build},
@@ -139,15 +235,15 @@ func (g *githubissuesNotifier) SendNotification(ctx context.Context, build *cbpb
 		return fmt.Errorf("failed to create a new HTTP request: %w", err)
 	}
 
-	setHeaders(req, g)
+	setHeaders(req)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to make HTTP request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		log.Warningf("got a non-OK response status %q (%d) from %q", resp.Status, resp.StatusCode, webhookURL)
 	}
 
@@ -159,21 +255,25 @@ func (g *githubissuesNotifier) SendNotification(ctx context.Context, build *cbpb
 		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 			log.Warningf("failed to decode JSON response: %v", err)
 		}
-		if data["state"] != nil && data["state"].(string) == "open" {
-			issueURL := data["url"].(string)
-			req, err := http.NewRequest(http.MethodPatch, issueURL, strings.NewReader(`{"state": "closed"}`))
-			if err != nil {
-				log.Warningf("failed to create a new HTTP request: %v", err)
+		if state, ok := data["state"].(string); ok && state == "open" {
+			issueURL, ok := data["url"].(string)
+			if !ok || issueURL == "" {
+				log.Warningf("missing issue URL in GitHub response, skipping auto-close")
+				return nil
 			}
-			setHeaders(req, g)
-			resp, err := http.DefaultClient.Do(req)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPatch, issueURL, strings.NewReader(`{"state": "closed"}`))
+			if err != nil {
+				return fmt.Errorf("failed to create auto-close HTTP request: %w", err)
+			}
+			setHeaders(req)
+			resp, err := client.Do(req)
 			if err != nil {
 				return fmt.Errorf("failed to make HTTP request: %w", err)
 			}
 			defer resp.Body.Close()
 
 			if resp.StatusCode != http.StatusOK {
-				log.Warningf("got a non-OK response status %q (%d) from %q", resp.Status, resp.StatusCode, webhookURL)
+				log.Warningf("got a non-OK response status %q (%d) from %q", resp.Status, resp.StatusCode, issueURL)
 			}
 
 			log.V(2).Infoln("send close issue HTTP request successfully")
@@ -182,9 +282,8 @@ func (g *githubissuesNotifier) SendNotification(ctx context.Context, build *cbpb
 	return nil
 }
 
-func setHeaders(req *http.Request, g *githubissuesNotifier) {
+func setHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
-	req.Header.Set("Authorization", fmt.Sprintf("token %s", g.githubToken))
 	req.Header.Set("User-Agent", "GCB-Notifier/0.1 (http)")
 }
 
@@ -202,20 +301,25 @@ func getCommitter(ctx context.Context, build *cbpb.Build, g *githubissuesNotifie
 	if refName == "" {
 		return fmt.Errorf("no ref name found in substitutions"), ""
 	}
+	repo := GetGithubRepo(build)
+	client, err := g.clientForRepo(repo)
+	if err != nil {
+		return err, ""
+	}
 	webhookURL := ""
 	// if tag, use /releases/tags/{tag} instead of /commits/{refName}
 	if build.Substitutions["TAG_NAME"] != "" {
-		webhookURL = fmt.Sprintf("%s/%s/releases/tags/%s", githubApiEndpoint, GetGithubRepo(build), refName)
+		webhookURL = fmt.Sprintf("%s/%s/releases/tags/%s", githubApiEndpoint, repo, refName)
 	} else {
-		webhookURL = fmt.Sprintf("%s/%s/commits/%s", githubApiEndpoint, GetGithubRepo(build), refName)
+		webhookURL = fmt.Sprintf("%s/%s/commits/%s", githubApiEndpoint, repo, refName)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, webhookURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create a new HTTP request: %w", err), ""
 	}
-	setHeaders(req, g)
+	setHeaders(req)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to make HTTP request: %w", err), ""
 	}
